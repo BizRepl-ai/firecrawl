@@ -3,6 +3,7 @@ import { chromium, Browser, BrowserContext, Route, Request as PlaywrightRequest,
 import dotenv from 'dotenv';
 import UserAgent from 'user-agents';
 import { getError } from './helpers/get_error';
+import { EgressTracker, isNonPublicAddress, privateHopInChain, refuseWebSockets } from './helpers/egressGuard';
 import { lookup } from 'dns/promises';
 import IPAddr from 'ipaddr.js';
 
@@ -34,11 +35,9 @@ const normalizeHostname = (hostname: string): string => hostname.toLowerCase().r
 
 const isHttpProtocol = (protocol: string): boolean => protocol === 'http:' || protocol === 'https:';
 
-const isIPPrivate = (address: string): boolean => {
-  if (!IPAddr.isValid(address)) return false;
-  const parsedAddress = IPAddr.parse(address);
-  return parsedAddress.range() !== 'unicast';
-};
+// An IP that is not public unicast (helpers/egressGuard.ts: 2000::/3 for IPv6, mapped IPv4 unwrapped). A host
+// name is not an IP: false here, and the name is resolved and checked instead.
+const isIPPrivate = (address: string): boolean => IPAddr.isValid(address) && isNonPublicAddress(address);
 
 const isLocalHostname = (hostname: string): boolean =>
   hostname === 'localhost' || hostname.endsWith('.localhost');
@@ -114,6 +113,8 @@ const assertSafeTargetUrl = async (urlString: string): Promise<void> => {
 
 type ContextSecurityState = {
   blockedNavigationRequestUrl: string | null;
+  /** Every response's real server address (helpers/egressGuard.ts); null when not guarded. */
+  egress: EgressTracker | null;
 };
 class Semaphore {
   private permits: number;
@@ -203,6 +204,7 @@ const createContext = async (skipTlsVerification: boolean = false, useProxy: boo
   const viewport = { width: 1280, height: 800 };
   const securityState: ContextSecurityState = {
     blockedNavigationRequestUrl: null,
+    egress: null,
   };
 
   const contextOptions: any = {
@@ -227,6 +229,18 @@ const createContext = async (skipTlsVerification: boolean = false, useProxy: boo
   }
 
   const newContext = await browser.newContext(contextOptions);
+
+  // No WebSockets: neither guard below can see one (helpers/egressGuard.ts).
+  await refuseWebSockets(newContext);
+
+  // Where each response really came from, redirect hops included (the route guard below never sees a
+  // redirect hop, nor the address Chromium resolved for itself). Through a proxy the address is the proxy's
+  // and the target is resolved on the proxy's network, so there is nothing of ours to guard.
+  if (!ALLOW_LOCAL_WEBHOOKS && !contextOptions.proxy) {
+    const egress = new EgressTracker();
+    securityState.egress = egress;
+    newContext.on('response', response => egress.observe(response));
+  }
 
   if (BLOCK_MEDIA) {
     await newContext.route('**/*.{png,jpg,jpeg,gif,svg,mp3,mp4,avi,flac,ogg,wav,webm}', async (route: Route, request: PlaywrightRequest) => {
@@ -278,6 +292,24 @@ const isValidUrl = (urlString: string): boolean => {
   }
 };
 
+/**
+ * Refuses the scrape when any answer so far (the navigation's redirect hops, the final response, any
+ * subresource) came from a non-public address: the page's content must not leave this service then.
+ */
+const refusePrivateAnswers = async (
+  page: Page,
+  response: Awaited<ReturnType<Page['goto']>>,
+  securityState: ContextSecurityState,
+): Promise<void> => {
+  if (!securityState.egress) return;
+  const hop = (await privateHopInChain(response)) ?? (await securityState.egress.verdict());
+  if (hop) {
+    throw new InsecureConnectionError(hop.url, `answered from the non-public address ${hop.ipAddress}`);
+  }
+  // Where the page ended up (redirects, a script's navigation), checked like a URL asked for.
+  await assertSafeTargetUrl(page.url());
+};
+
 const scrapePage = async (
   page: Page,
   url: string,
@@ -313,6 +345,9 @@ const scrapePage = async (
     }
   }
 
+  // Before any of the page is read, and again after (a subresource may have answered in between).
+  await refusePrivateAnswers(page, response, securityState);
+
   let headers = null, content = await page.content();
   let ct: string | undefined = undefined;
   if (response) {
@@ -322,6 +357,8 @@ const scrapePage = async (
       content = (await response.body()).toString("utf8"); // TODO: determine real encoding
     }
   }
+
+  await refusePrivateAnswers(page, response, securityState);
 
   return {
     content,
