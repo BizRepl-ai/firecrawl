@@ -81,15 +81,24 @@ export class EgressTracker {
 
 /**
  * The main navigation's whole redirect chain, checked hop by hop: the final response and every redirect
- * response before it (Request.redirectedFrom()). The first hop that came from a non-public address, or null.
+ * response before it (Request.redirectedFrom()). Every hop must have come from a public unicast address; a hop
+ * whose address cannot be read, or whose response is missing, is refused too (a navigation hop is always a fresh
+ * connection in a new context, so Chromium knows its address). The first hop refused, or null.
  */
 export const privateHopInChain = async (finalResponse: ResponseLike | null): Promise<PrivateAnswer | null> => {
   if (!finalResponse) return null;
-  const tracker = new EgressTracker();
-  tracker.observe(finalResponse);
+  const hops: Array<{ url: string; response: ResponseLike | null }> = [
+    { url: finalResponse.url(), response: finalResponse },
+  ];
   for (let request = finalResponse.request().redirectedFrom(); request; request = request.redirectedFrom()) {
-    const hop = await request.response().catch(() => null);
-    if (hop) tracker.observe(hop);
+    const response = await request.response().catch(() => null);
+    hops.push({ url: response?.url() ?? '(redirect hop without a response)', response });
   }
-  return tracker.verdict();
+  // Oldest hop first, so the answer names where the chain first left public space.
+  for (const hop of hops.reverse()) {
+    const address = hop.response ? await hop.response.serverAddr().catch(() => null) : null;
+    if (!address) return { url: hop.url, ipAddress: 'unknown' };
+    if (isNonPublicAddress(address.ipAddress)) return { url: hop.url, ipAddress: address.ipAddress };
+  }
+  return null;
 };

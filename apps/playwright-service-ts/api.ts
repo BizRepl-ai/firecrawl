@@ -296,6 +296,7 @@ const isValidUrl = (urlString: string): boolean => {
  * subresource) came from a non-public address: the page's content must not leave this service then.
  */
 const refusePrivateAnswers = async (
+  page: Page,
   response: Awaited<ReturnType<Page['goto']>>,
   securityState: ContextSecurityState,
 ): Promise<void> => {
@@ -304,6 +305,8 @@ const refusePrivateAnswers = async (
   if (hop) {
     throw new InsecureConnectionError(hop.url, `answered from the non-public address ${hop.ipAddress}`);
   }
+  // Where the page ended up (redirects, a script's navigation), checked like a URL asked for.
+  await assertSafeTargetUrl(page.url());
 };
 
 const scrapePage = async (
@@ -342,7 +345,7 @@ const scrapePage = async (
   }
 
   // Before any of the page is read, and again after (a subresource may have answered in between).
-  await refusePrivateAnswers(response, securityState);
+  await refusePrivateAnswers(page, response, securityState);
 
   let headers = null, content = await page.content();
   let ct: string | undefined = undefined;
@@ -354,7 +357,7 @@ const scrapePage = async (
     }
   }
 
-  await refusePrivateAnswers(response, securityState);
+  await refusePrivateAnswers(page, response, securityState);
 
   return {
     content,

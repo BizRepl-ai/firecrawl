@@ -75,6 +75,33 @@ test('DNS rebinding: a public-looking name that connected to a private address i
   assert.equal((await privateHopInChain(only))?.url, 'https://rebind.example/');
 });
 
+test('a navigation hop whose address cannot be read, or that has no response, is refused (fail closed)', async () => {
+  const unknown = chain([
+    { url: 'https://a.example/', ip: '93.184.216.34' },
+    { url: 'https://b.example/', ip: null },
+  ]);
+  assert.deepEqual(await privateHopInChain(unknown[1]), { url: 'https://b.example/', ipAddress: 'unknown' });
+
+  const [final] = chain([{ url: 'https://c.example/', ip: '93.184.216.34' }]);
+  const orphan: ResponseLike = {
+    ...final,
+    request: () => ({
+      redirectedFrom: () => ({ redirectedFrom: () => null, response: async () => null }),
+      response: async () => final,
+    }),
+  };
+  assert.equal((await privateHopInChain(orphan))?.ipAddress, 'unknown');
+});
+
+test('the first hop that left public space is the one named', async () => {
+  const responses = chain([
+    { url: 'https://a.example/', ip: '93.184.216.34' },
+    { url: 'http://10.0.0.1/one', ip: '10.0.0.1' },
+    { url: 'http://127.0.0.1/two', ip: '127.0.0.1' },
+  ]);
+  assert.equal((await privateHopInChain(responses[2]))?.url, 'http://10.0.0.1/one');
+});
+
 test('an all-public chain, and no response at all, pass', async () => {
   const responses = chain([
     { url: 'https://a.example/', ip: '93.184.216.34' },
@@ -133,8 +160,11 @@ test('real Chromium: every redirect hop is a response carrying its real server a
     const final = await page.goto(`http://127.0.0.1:${port}/start`);
 
     assert.deepEqual(seen.slice(0, 2), ['/start', '/inner']);
+    // Chromium reports the address of the redirect hop itself, not only of the final response.
+    const redirectHop = await final!.request().redirectedFrom()!.response();
+    assert.equal((await redirectHop!.serverAddr())?.ipAddress, '127.0.0.1');
     const hop = await privateHopInChain(final);
-    assert.equal(hop?.ipAddress, '127.0.0.1');
+    assert.deepEqual(hop, { url: `http://127.0.0.1:${port}/start`, ipAddress: '127.0.0.1' });
     assert.equal((await tracker.verdict())?.url, `http://127.0.0.1:${port}/start`);
     await context.close();
   } finally {
