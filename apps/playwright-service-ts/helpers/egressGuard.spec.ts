@@ -1,0 +1,144 @@
+/**
+ * helpers/egressGuard.ts: the scrape is refused when any answer came from a non-public address.
+ *
+ * Unit tests with fake responses, then one test against a real Chromium (only when CHROME_PATH points at a
+ * Chromium build): it shows that Playwright reports every redirect hop as a response with the address the
+ * connection really went to, which is what the guard relies on and what the route guard cannot see.
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+import { EgressTracker, isNonPublicAddress, privateHopInChain, type RequestLike, type ResponseLike } from './egressGuard';
+
+test('non-public addresses: loopback, RFC 1918, link-local and metadata, CGN, ULA, unspecified, mapped', () => {
+  for (const address of [
+    '127.0.0.1', '127.8.9.10', '10.0.0.5', '172.16.0.1', '172.31.255.254', '192.168.1.1',
+    '169.254.169.254', '169.254.170.2', '100.64.0.1', '0.0.0.0', '255.255.255.255', '224.0.0.1',
+    '::1', '[::1]', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'fe80::1%eth0',
+    '::ffff:127.0.0.1', '::ffff:169.254.170.2', '::ffff:10.1.2.3',
+    'not-an-ip', '',
+  ]) {
+    assert.equal(isNonPublicAddress(address), true, address);
+  }
+});
+
+test('public unicast addresses pass, IPv4 written as IPv6 included', () => {
+  for (const address of ['93.184.216.34', '8.8.8.8', '172.32.0.1', '2606:4700:4700::1111', '[2a00:1450::1]', '::ffff:8.8.8.8']) {
+    assert.equal(isNonPublicAddress(address), false, address);
+  }
+});
+
+type Hop = { url: string; ip: string | null };
+
+/** A Playwright-shaped redirect chain: hops[0] redirected to hops[1] ... the last is the final response. */
+const chain = (hops: Hop[]): ResponseLike[] => {
+  const requests: RequestLike[] = [];
+  const responses: ResponseLike[] = [];
+  hops.forEach((hop, i) => {
+    responses.push({
+      url: () => hop.url,
+      serverAddr: async () => (hop.ip === null ? null : { ipAddress: hop.ip, port: 80 }),
+      request: () => requests[i],
+    });
+    requests.push({
+      redirectedFrom: () => (i === 0 ? null : requests[i - 1]),
+      response: async () => responses[i],
+    });
+  });
+  return responses;
+};
+
+test('a public page redirecting to a private address: the private hop is found', async () => {
+  const responses = chain([
+    { url: 'https://public.example/start', ip: '93.184.216.34' },
+    { url: 'http://169.254.170.2/v2/metadata', ip: '169.254.170.2' },
+  ]);
+  assert.deepEqual(await privateHopInChain(responses[1]), {
+    url: 'http://169.254.170.2/v2/metadata',
+    ipAddress: '169.254.170.2',
+  });
+});
+
+test('a private hop in the middle of the chain is found even when the last hop is public', async () => {
+  const responses = chain([
+    { url: 'https://a.example/', ip: '93.184.216.34' },
+    { url: 'http://127.0.0.1:3002/v1/crawl/x', ip: '127.0.0.1' },
+    { url: 'https://b.example/', ip: '8.8.8.8' },
+  ]);
+  assert.equal((await privateHopInChain(responses[2]))?.ipAddress, '127.0.0.1');
+});
+
+test('DNS rebinding: a public-looking name that connected to a private address is found', async () => {
+  const [only] = chain([{ url: 'https://rebind.example/', ip: '10.0.0.7' }]);
+  assert.equal((await privateHopInChain(only))?.url, 'https://rebind.example/');
+});
+
+test('an all-public chain, and no response at all, pass', async () => {
+  const responses = chain([
+    { url: 'https://a.example/', ip: '93.184.216.34' },
+    { url: 'https://www.a.example/', ip: '2606:4700:4700::1111' },
+  ]);
+  assert.equal(await privateHopInChain(responses[1]), null);
+  assert.equal(await privateHopInChain(null), null);
+});
+
+test('the tracker: the first private answer of the context wins; unknown addresses and failures are not held against it', async () => {
+  const tracker = new EgressTracker();
+  const [publicPage] = chain([{ url: 'https://a.example/', ip: '93.184.216.34' }]);
+  const [cached] = chain([{ url: 'https://a.example/cached.js', ip: null }]);
+  const failing: ResponseLike = {
+    url: () => 'https://a.example/gone',
+    serverAddr: async () => {
+      throw new Error('target closed');
+    },
+    request: () => ({ redirectedFrom: () => null, response: async () => null }),
+  };
+  tracker.observe(publicPage);
+  tracker.observe(cached);
+  tracker.observe(failing);
+  assert.equal(await tracker.verdict(), null);
+
+  const [xhr] = chain([{ url: 'http://192.168.0.10/api', ip: '192.168.0.10' }]);
+  const [later] = chain([{ url: 'http://127.0.0.1/', ip: '127.0.0.1' }]);
+  tracker.observe(xhr);
+  tracker.observe(later);
+  assert.deepEqual(await tracker.verdict(), { url: 'http://192.168.0.10/api', ipAddress: '192.168.0.10' });
+});
+
+test('real Chromium: every redirect hop is a response carrying its real server address', { skip: !process.env.CHROME_PATH }, async () => {
+  const { chromium } = await import('playwright');
+  const server = http.createServer((req, res) => {
+    if (req.url === '/start') {
+      res.writeHead(302, { Location: '/inner' });
+      res.end();
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"secret":"from-inside"}');
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ['--no-sandbox'] });
+  try {
+    const context = await browser.newContext();
+    const tracker = new EgressTracker();
+    const seen: string[] = [];
+    context.on('response', response => {
+      seen.push(new URL(response.url()).pathname);
+      tracker.observe(response);
+    });
+    const page = await context.newPage();
+    const final = await page.goto(`http://127.0.0.1:${port}/start`);
+
+    assert.deepEqual(seen.slice(0, 2), ['/start', '/inner']);
+    const hop = await privateHopInChain(final);
+    assert.equal(hop?.ipAddress, '127.0.0.1');
+    assert.equal((await tracker.verdict())?.url, `http://127.0.0.1:${port}/start`);
+    await context.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
