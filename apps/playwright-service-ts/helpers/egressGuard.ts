@@ -34,16 +34,35 @@ export interface PrivateAnswer {
   readonly ipAddress: string;
 }
 
+const GLOBAL_UNICAST_V6 = IPAddr.parseCIDR('2000::/3');
+
 /**
  * True unless `address` is a public unicast IP. Brackets and an IPv6 zone id are dropped, an IPv4 address
  * written as IPv6 (::ffff:a.b.c.d) is judged as the IPv4 address it is, and anything that is not an IP at
- * all counts as private (fail closed: this is the address of a connection, it can only be an IP).
+ * all counts as private (fail closed: this is the address of a connection, it can only be an IP). An IPv6
+ * address must also lie in 2000::/3, the only global unicast space, as the app's own check requires
+ * (ipaddr.js calls e.g. the IPv4-compatible ::7f00:1 "unicast").
  */
 export const isNonPublicAddress = (address: string): boolean => {
   const bare = address.trim().replace(/^\[|\]$/g, '').split('%')[0];
   if (!IPAddr.isValid(bare)) return true;
-  return IPAddr.process(bare).range() !== 'unicast';
+  const parsed = IPAddr.process(bare);
+  if (parsed.range() !== 'unicast') return true;
+  return parsed.kind() === 'ipv6' && !(parsed as IPAddr.IPv6).match(GLOBAL_UNICAST_V6 as [IPAddr.IPv6, number]);
 };
+
+/** What this module needs of a Playwright BrowserContext to refuse WebSockets. */
+export interface WebSocketRouter {
+  routeWebSocket(url: RegExp, handler: (ws: { close(): Promise<void> | void }) => unknown): Promise<void>;
+}
+
+/**
+ * Closes every WebSocket a page opens, before it connects. Neither the route guard nor the response check
+ * sees a WebSocket (no route, no response event), so page script could otherwise open ws:// to an internal or
+ * rebinding host and write what it receives into the page. A crawler has no use for WebSockets.
+ */
+export const refuseWebSockets = (context: WebSocketRouter): Promise<void> =>
+  context.routeWebSocket(/.*/, ws => ws.close());
 
 /**
  * Records the address of every response it is shown; `verdict()` waits for all of them and returns the first

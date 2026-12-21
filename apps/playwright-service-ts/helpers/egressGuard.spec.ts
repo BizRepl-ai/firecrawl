@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
-import { EgressTracker, isNonPublicAddress, privateHopInChain, type RequestLike, type ResponseLike } from './egressGuard';
+import { EgressTracker, isNonPublicAddress, privateHopInChain, refuseWebSockets, type RequestLike, type ResponseLike } from './egressGuard';
 
 test('non-public addresses: loopback, RFC 1918, link-local and metadata, CGN, ULA, unspecified, mapped', () => {
   for (const address of [
@@ -19,6 +19,8 @@ test('non-public addresses: loopback, RFC 1918, link-local and metadata, CGN, UL
     '::1', '[::1]', '::', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'fe80::1%eth0',
     '::ffff:127.0.0.1', '::ffff:169.254.170.2', '::ffff:10.1.2.3',
     'not-an-ip', '',
+    // IPv6 outside 2000::/3, which ipaddr.js may still call "unicast": IPv4-compatible, discard-only, NAT64.
+    '::7f00:1', '::127.0.0.1', '::102:304', '100::1', '64:ff9b::7f00:1', '4000::1', 'e000::1',
   ]) {
     assert.equal(isNonPublicAddress(address), true, address);
   }
@@ -167,6 +169,47 @@ test('real Chromium: every redirect hop is a response carrying its real server a
     assert.deepEqual(hop, { url: `http://127.0.0.1:${port}/start`, ipAddress: '127.0.0.1' });
     assert.equal((await tracker.verdict())?.url, `http://127.0.0.1:${port}/start`);
     await context.close();
+  } finally {
+    await browser.close();
+    server.close();
+  }
+});
+
+test('real Chromium: page script cannot open a WebSocket once refused (and can without, so the test sees one)', { skip: !process.env.CHROME_PATH }, async () => {
+  const { chromium } = await import('playwright');
+  let upgrades = 0;
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html' });
+    res.end('<html><body>page</body></html>');
+  });
+  server.on('upgrade', (_req, socket) => {
+    upgrades++;
+    socket.destroy();
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, args: ['--no-sandbox'] });
+  const openSocket = async (guarded: boolean): Promise<void> => {
+    const context = await browser.newContext();
+    if (guarded) await refuseWebSockets(context);
+    const page = await context.newPage();
+    await page.goto(`http://127.0.0.1:${port}/`);
+    await page.evaluate(
+      wsUrl =>
+        new Promise<void>(resolve => {
+          const ws = new WebSocket(wsUrl);
+          ws.onopen = ws.onerror = ws.onclose = () => resolve();
+          setTimeout(resolve, 2000);
+        }),
+      `ws://127.0.0.1:${port}/inside`,
+    );
+    await context.close();
+  };
+  try {
+    await openSocket(false);
+    assert.equal(upgrades, 1, 'control: without the guard the server sees the WebSocket upgrade');
+    await openSocket(true);
+    assert.equal(upgrades, 1, 'with refuseWebSockets the upgrade never reaches the server');
   } finally {
     await browser.close();
     server.close();
